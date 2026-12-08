@@ -1,0 +1,405 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>HotelVista VR - 360° Room Viewer</title>
+<style>
+  * {
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0;
+    user-select: none;
+    -webkit-user-select: none;
+  }
+  html, body {
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: #0D1728;
+    font-family: "Segoe UI", Arial, sans-serif;
+    color: #F4F6FA;
+  }
+  #viewerContainer {
+    position: relative;
+    width: 100%;
+    height: 100%;
+    cursor: grab;
+    background: radial-gradient(circle at center, #172943 0%, #0D1728 100%);
+  }
+  #viewerContainer.dragging {
+    cursor: grabbing;
+  }
+  #panoCanvas {
+    width: 100%;
+    height: 100%;
+    display: block;
+  }
+  #hudOverlay {
+    position: absolute;
+    left: 16px;
+    bottom: 16px;
+    background: rgba(13, 23, 40, 0.78);
+    border: 1px solid rgba(216, 181, 109, 0.45);
+    border-radius: 10px;
+    padding: 8px 14px;
+    font-size: 12px;
+    color: #DCE5F2;
+    pointer-events: none;
+  }
+  #hudCoords {
+    color: #D8B56D;
+    font-weight: bold;
+    margin-bottom: 2px;
+  }
+  #badge360 {
+    position: absolute;
+    top: 14px;
+    left: 16px;
+    background: rgba(13, 23, 40, 0.82);
+    border: 1px solid #D8B56D;
+    color: #D8B56D;
+    border-radius: 20px;
+    padding: 5px 12px;
+    font-size: 12px;
+    font-weight: bold;
+    letter-spacing: 0.6px;
+    pointer-events: none;
+  }
+  #statusBox {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    text-align: center;
+    padding: 24px;
+    background: rgba(13, 23, 40, 0.92);
+    color: #F4F6FA;
+  }
+  #statusBox.hidden {
+    display: none;
+  }
+  #statusTitle {
+    color: #D8B56D;
+    font-size: 20px;
+    font-weight: bold;
+    margin-bottom: 8px;
+  }
+  #statusMsg {
+    color: #DCE5F2;
+    font-size: 14px;
+    max-width: 520px;
+    line-height: 1.5;
+  }
+</style>
+</head>
+<body>
+  <div id="viewerContainer">
+    <canvas id="panoCanvas"></canvas>
+    <div id="badge360">360° EQUIRECTANGULAR TOUR</div>
+    <div id="hudOverlay">
+      <div id="hudCoords">Yaw: 0° | Pitch: 0° | Zoom: 100%</div>
+      <div>Drag horizontally/vertically to look around &bull; Scroll to zoom &bull; Double-click to reset</div>
+    </div>
+    <div id="statusBox">
+      <div id="statusTitle">Loading 360° Panorama...</div>
+      <div id="statusMsg">Preparing interactive room view.</div>
+    </div>
+  </div>
+
+<script>
+(function() {
+  var container = document.getElementById('viewerContainer');
+  var canvas = document.getElementById('panoCanvas');
+  var ctx = canvas.getContext('2d');
+  var hudCoords = document.getElementById('hudCoords');
+  var statusBox = document.getElementById('statusBox');
+  var statusTitle = document.getElementById('statusTitle');
+  var statusMsg = document.getElementById('statusMsg');
+
+  var srcWidth = 0;
+  var srcHeight = 0;
+  var srcPixels = null; // Uint32Array of equirectangular image
+
+  var yaw = 0;       // degrees (-180..180 or continuous)
+  var pitch = 0;     // degrees (-85..85)
+  var fov = 75;      // degrees (35..105)
+  var minFov = 35;
+  var maxFov = 105;
+  var defaultYaw = 0;
+  var defaultPitch = 0;
+  var defaultFov = 75;
+
+  var isDragging = false;
+  var lastX = 0;
+  var lastY = 0;
+  var autoRotate = false;
+  var autoRotateTimer = null;
+  var settleTimer = null;
+  var renderScheduled = false;
+
+  // Reusable offscreen buffer for fast rendering
+  var bufCanvas = document.createElement('canvas');
+  var bufCtx = bufCanvas.getContext('2d');
+  var bufImageData = null;
+  var bufPixels = null;
+
+  function showStatus(title, msg) {
+    statusTitle.textContent = title;
+    statusMsg.textContent = msg;
+    statusBox.classList.remove('hidden');
+  }
+
+  function hideStatus() {
+    statusBox.classList.add('hidden');
+  }
+
+  function updateHud() {
+    var normYaw = ((yaw % 360) + 360) % 360;
+    if (normYaw > 180) normYaw -= 360;
+    var zoomPct = Math.round((defaultFov / fov) * 100);
+    hudCoords.textContent =
+      'Yaw: ' + Math.round(normYaw) + '°  |  Pitch: ' + Math.round(pitch) + '°  |  Zoom: ' + zoomPct + '%';
+  }
+
+  function ensureBuffer(w, h) {
+    if (bufCanvas.width !== w || bufCanvas.height !== h) {
+      bufCanvas.width = w;
+      bufCanvas.height = h;
+      bufImageData = bufCtx.createImageData(w, h);
+      bufPixels = new Uint32Array(bufImageData.data.buffer);
+    }
+    if (canvas.width !== w || canvas.height !== h) {
+      canvas.width = w;
+      canvas.height = h;
+    }
+  }
+
+  function renderFrame(highQuality) {
+    if (!srcPixels || srcWidth === 0 || srcHeight === 0) {
+      return;
+    }
+
+    var cw = container.clientWidth || 900;
+    var ch = container.clientHeight || 520;
+    var scale = highQuality ? 0.85 : 0.55;
+    var w = Math.max(320, Math.min(1024, Math.round(cw * scale)));
+    var h = Math.max(200, Math.min(600, Math.round(ch * scale)));
+
+    ensureBuffer(w, h);
+
+    var yawRad = yaw * Math.PI / 180.0;
+    var pitchRad = pitch * Math.PI / 180.0;
+    var cosY = Math.cos(yawRad);
+    var sinY = Math.sin(yawRad);
+    var cosP = Math.cos(pitchRad);
+    var sinP = Math.sin(pitchRad);
+
+    var tanHalfFov = Math.tan((fov * Math.PI / 180.0) * 0.5);
+    var aspect = w / h;
+    var invW2 = (2.0 / w) * tanHalfFov * aspect;
+    var invH2 = (2.0 / h) * tanHalfFov;
+    var xOffset = tanHalfFov * aspect;
+    var yOffset = tanHalfFov;
+
+    var sw = srcWidth;
+    var sh = srcHeight;
+    var shMax = sh - 1;
+    var invTwoPi = 1.0 / (2.0 * Math.PI);
+    var invPi = 1.0 / Math.PI;
+    var src = srcPixels;
+    var dst = bufPixels;
+
+    var py, px, idx = 0;
+    for (py = 0; py < h; py++) {
+      var ny = yOffset - (py + 0.5) * invH2;
+      var y1 = ny * cosP + sinP;
+      var z1 = -ny * sinP + cosP;
+
+      for (px = 0; px < w; px++) {
+        var nx = (px + 0.5) * invW2 - xOffset;
+
+        var rx = nx * cosY + z1 * sinY;
+        var ry = y1;
+        var rz = -nx * sinY + z1 * cosY;
+
+        var invLen = 1.0 / Math.sqrt(rx * rx + ry * ry + rz * rz);
+        var syNorm = ry * invLen;
+        if (syNorm > 1.0) syNorm = 1.0;
+        else if (syNorm < -1.0) syNorm = -1.0;
+
+        var theta = Math.atan2(rx, rz);
+        var phi = Math.asin(syNorm);
+
+        var u = theta * invTwoPi + 0.5;
+        var v = 0.5 - phi * invPi;
+
+        var sx = (u * sw) | 0;
+        if (sx >= sw) sx -= sw;
+        else if (sx < 0) sx += sw;
+
+        var sy = (v * sh) | 0;
+        if (sy > shMax) sy = shMax;
+        else if (sy < 0) sy = 0;
+
+        dst[idx++] = src[sy * sw + sx];
+      }
+    }
+
+    ctx.putImageData(bufImageData, 0, 0);
+    updateHud();
+  }
+
+  function scheduleRender(immediateQuality) {
+    if (settleTimer) {
+      clearTimeout(settleTimer);
+      settleTimer = null;
+    }
+    if (!renderScheduled) {
+      renderScheduled = true;
+      window.requestAnimationFrame(function() {
+        renderScheduled = false;
+        renderFrame(!!immediateQuality);
+      });
+    }
+    if (!immediateQuality && !autoRotate) {
+      settleTimer = setTimeout(function() {
+        renderFrame(true);
+      }, 110);
+    }
+  }
+
+  // Mouse drag handlers
+  container.addEventListener('mousedown', function(e) {
+    if (e.button !== 0) return;
+    isDragging = true;
+    lastX = e.clientX;
+    lastY = e.clientY;
+    container.classList.add('dragging');
+  });
+
+  window.addEventListener('mousemove', function(e) {
+    if (!isDragging) return;
+    var dx = e.clientX - lastX;
+    var dy = e.clientY - lastY;
+    lastX = e.clientX;
+    lastY = e.clientY;
+
+    var sensitivity = fov / 420.0;
+    yaw -= dx * sensitivity;
+    pitch += dy * sensitivity;
+    if (pitch > 85) pitch = 85;
+    if (pitch < -85) pitch = -85;
+
+    scheduleRender(false);
+  });
+
+  window.addEventListener('mouseup', function() {
+    if (isDragging) {
+      isDragging = false;
+      container.classList.remove('dragging');
+      scheduleRender(true);
+    }
+  });
+
+  // Wheel zoom
+  container.addEventListener('wheel', function(e) {
+    e.preventDefault();
+    var delta = e.deltaY > 0 ? 5 : -5;
+    setFov(fov + delta);
+  }, { passive: false });
+
+  container.addEventListener('dblclick', function() {
+    window.resetPanoramaView();
+  });
+
+  window.addEventListener('resize', function() {
+    scheduleRender(true);
+  });
+
+  function setFov(newFov) {
+    fov = Math.max(minFov, Math.min(maxFov, newFov));
+    scheduleRender(false);
+  }
+
+  // Public API invoked from JavaFX WebEngine
+  window.loadPanorama = function(imageSrc) {
+    if (!imageSrc) {
+      showStatus('Panorama Unavailable', 'No 360° panoramic image was provided for this room.');
+      return;
+    }
+    showStatus('Loading 360° Panorama...', 'Decoding equirectangular room view.');
+    var img = new Image();
+    img.onload = function() {
+      try {
+        var off = document.createElement('canvas');
+        off.width = img.width;
+        off.height = img.height;
+        var offCtx = off.getContext('2d');
+        offCtx.drawImage(img, 0, 0);
+        var imgData = offCtx.getImageData(0, 0, img.width, img.height);
+        srcWidth = img.width;
+        srcHeight = img.height;
+        srcPixels = new Uint32Array(imgData.data.buffer);
+        yaw = defaultYaw;
+        pitch = defaultPitch;
+        fov = defaultFov;
+        hideStatus();
+        renderFrame(true);
+      } catch (err) {
+        showStatus('Unable to Render 360° View', 'Error processing panorama image: ' + err.message);
+      }
+    };
+    img.onerror = function() {
+      showStatus('Image Load Error', 'Could not load the 360° panoramic room image.');
+    };
+    img.src = imageSrc;
+  };
+
+  window.zoomInPanorama = function() {
+    setFov(fov - 10);
+  };
+
+  window.zoomOutPanorama = function() {
+    setFov(fov + 10);
+  };
+
+  window.resetPanoramaView = function() {
+    yaw = defaultYaw;
+    pitch = defaultPitch;
+    fov = defaultFov;
+    scheduleRender(true);
+  };
+
+  window.toggleAutoRotate = function() {
+    autoRotate = !autoRotate;
+    if (autoRotate) {
+      if (autoRotateTimer) clearInterval(autoRotateTimer);
+      autoRotateTimer = setInterval(function() {
+        if (!isDragging && srcPixels) {
+          yaw = (yaw + 0.6) % 360;
+          renderFrame(false);
+        }
+      }, 40);
+    } else {
+      if (autoRotateTimer) {
+        clearInterval(autoRotateTimer);
+        autoRotateTimer = null;
+      }
+      scheduleRender(true);
+    }
+    return autoRotate;
+  };
+
+  window.stopAutoRotate = function() {
+    autoRotate = false;
+    if (autoRotateTimer) {
+      clearInterval(autoRotateTimer);
+      autoRotateTimer = null;
+    }
+  };
+})();
+</script>
+</body>
+</html>
